@@ -41,6 +41,17 @@ app.use("/uploads", express.static(path.join(__dirname, "..", "uploads")));
 app.use("/static", express.static(path.join(__dirname, "..", "static")));
 
 app.get("/health", (req, res) => res.json({ ok: true }));
+
+// API Key middleware
+const { config: serverConfig } = require("./config");
+app.use("/api", (req, res, next) => {
+  const apiKey = req.headers["x-api-key"];
+  if (serverConfig.apiKey && apiKey !== serverConfig.apiKey) {
+    return res.status(401).json({ error: "Unauthorized: Invalid API Key" });
+  }
+  next();
+});
+
 app.use("/api", router);
 
 const port = process.env.PORT ? Number(process.env.PORT) : 8787;

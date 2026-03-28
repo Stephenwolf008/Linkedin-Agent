@@ -2,183 +2,191 @@ const express = require("express");
 const { z } = require("zod");
 const { nanoid } = require("nanoid");
 const { db } = require("./db");
-const { generateDraft } = require("./generate");
-const { LinkedInPublisher } = require("./linkedin");
+const { 
+  generateSingleDraft, 
+  generateSeriesPlan, 
+  generateSeriesDraft,
+  generateImagePrompt,
+  getTrendingTopics 
+} = require("./generate");
 const { config } = require("./config");
 
 const router = express.Router();
-const linkedInPublisher = new LinkedInPublisher();
 
-const createDraftSchema = z.object({
-  rawInput: z.string().min(1),
-  options: z
-    .object({
-      tone: z.string().optional(),
-      audience: z.string().optional(),
-      length: z.string().optional(),
-      hashtags: z.string().optional(),
-    })
-    .optional(),
+// Input Schemas
+const singleDraftSchema = z.object({
+  rawInput: z.string().optional(),
+  options: z.object({
+    tone: z.string().optional(),
+    audience: z.string().optional(),
+    length: z.string().optional(),
+    provider: z.string().optional(),
+  }).optional(),
 });
 
-function rowToDraft(row) {
-  return {
-    id: row.id,
-    rawInput: row.raw_input,
-    writerPrompt: row.writer_prompt,
-    postText: row.post_text,
-    images: JSON.parse(row.images_json),
-    status: row.status,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
+const seriesPlanSchema = z.object({
+  title: z.string().min(1),
+  totalDays: z.number().min(2).max(100),
+  options: z.object({ provider: z.string().optional() }).optional(),
+});
 
-router.post("/drafts", async (req, res) => {
+const seriesDraftSchema = z.object({
+  currentDay: z.number().min(1),
+  options: z.object({
+    tone: z.string().optional(),
+    audience: z.string().optional(),
+    length: z.string().optional(),
+    provider: z.string().optional(),
+  }).optional(),
+});
+
+// Single Draft Generation
+router.post("/generate", async (req, res) => {
   try {
-    const parsed = createDraftSchema.safeParse(req.body);
+    const parsed = singleDraftSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res
-        .status(400)
-        .json({ error: "Invalid payload", details: parsed.error.flatten() });
+      return res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
     }
 
     const { rawInput, options } = parsed.data;
-    const { writerPrompt, postText, images } = await generateDraft(
-      rawInput,
-      options,
-    );
+    const { postText } = await generateSingleDraft(rawInput, options);
+    const imagePrompt = await generateImagePrompt(postText, options);
 
     const id = nanoid();
     const now = new Date().toISOString();
 
     db.prepare(
-      `INSERT INTO drafts (id, raw_input, writer_prompt, post_text, images_json, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      rawInput,
-      writerPrompt,
-      postText,
-      JSON.stringify(images),
-      "draft",
-      now,
-      now,
-    );
+      `INSERT INTO drafts (id, raw_input, post_text, image_prompt, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, rawInput || '', postText, imagePrompt, "draft", now, now);
 
     const row = db.prepare("SELECT * FROM drafts WHERE id = ?").get(id);
-    return res.json({ draft: rowToDraft(row) });
+    return res.json({ draft: row });
   } catch (err) {
     console.error("Generate draft error:", err);
-    return res
-      .status(500)
-      .json({ error: err.message || "Failed to generate draft" });
+    return res.status(500).json({ error: err.message || "Failed to generate draft" });
   }
 });
 
-router.get("/drafts/:id", (req, res) => {
-  const row = db
-    .prepare("SELECT * FROM drafts WHERE id = ?")
-    .get(req.params.id);
-  if (!row) return res.status(404).json({ error: "Not found" });
-  return res.json({ draft: rowToDraft(row) });
-});
-
-router.post("/drafts/:id/regenerate", async (req, res) => {
+// Create Series Plan
+router.post("/series", async (req, res) => {
   try {
-    const row = db
-      .prepare("SELECT * FROM drafts WHERE id = ?")
-      .get(req.params.id);
-    if (!row) return res.status(404).json({ error: "Not found" });
+    const parsed = seriesPlanSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
+    }
 
-    const rawInput = row.raw_input;
-    const { writerPrompt, postText, images } = await generateDraft(
-      rawInput,
-      {},
-    );
+    const { title, totalDays, options } = parsed.data;
+    const planJson = await generateSeriesPlan(title, totalDays, options);
+
+    const id = nanoid();
     const now = new Date().toISOString();
 
     db.prepare(
-      `UPDATE drafts
-       SET writer_prompt = ?, post_text = ?, images_json = ?, status = ?, updated_at = ?
-       WHERE id = ?`,
-    ).run(
-      writerPrompt,
-      postText,
-      JSON.stringify(images),
-      "draft",
-      now,
-      req.params.id,
-    );
+      `INSERT INTO series (id, title, total_days, current_day, plan_json, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, title, totalDays, 1, JSON.stringify(planJson), "active", now, now);
 
-    const updated = db
-      .prepare("SELECT * FROM drafts WHERE id = ?")
-      .get(req.params.id);
-    return res.json({ draft: rowToDraft(updated) });
+    const row = db.prepare("SELECT * FROM series WHERE id = ?").get(id);
+    return res.json({ series: { ...row, plan_json: JSON.parse(row.plan_json) } });
   } catch (err) {
-    console.error("Regenerate error:", err);
-    return res
-      .status(500)
-      .json({ error: err.message || "Failed to regenerate" });
+    console.error("Create series error:", err);
+    return res.status(500).json({ error: err.message || "Failed to create series" });
   }
 });
 
-router.post("/drafts/:id/publish", async (req, res) => {
+// Generate Series Post for a Day
+router.post("/series/:id/generate", async (req, res) => {
   try {
-    const row = db
-      .prepare("SELECT * FROM drafts WHERE id = ?")
-      .get(req.params.id);
-    if (!row) return res.status(404).json({ error: "Not found" });
-
-    const images = JSON.parse(row.images_json);
-    const imagePaths = images.map((img) => img.localPath).filter(Boolean);
-
-    // Publish to LinkedIn
-    const result = await linkedInPublisher.post({
-      text: row.post_text,
-      imagePaths,
-    });
-
-    if (!result.success) {
-      return res
-        .status(500)
-        .json({ error: result.error || "LinkedIn publish failed" });
+    const parsed = seriesDraftSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid payload", details: parsed.error.flatten() });
     }
 
-    const now = new Date().toISOString();
-    db.prepare("UPDATE drafts SET status = ?, updated_at = ? WHERE id = ?").run(
-      "published",
-      now,
-      req.params.id,
-    );
+    const seriesId = req.params.id;
+    const { currentDay, options } = parsed.data;
 
-    const updated = db
-      .prepare("SELECT * FROM drafts WHERE id = ?")
-      .get(req.params.id);
-    return res.json({ draft: rowToDraft(updated), publishResult: result });
+    const seriesRow = db.prepare("SELECT * FROM series WHERE id = ?").get(seriesId);
+    if (!seriesRow) return res.status(404).json({ error: "Series not found" });
+
+    const plan = JSON.parse(seriesRow.plan_json);
+    const dayPlan = plan.find(p => p.day === currentDay);
+    if (!dayPlan) return res.status(400).json({ error: "Day not found in series plan" });
+
+    const { postText } = await generateSeriesDraft(
+      seriesRow.title, 
+      seriesRow.total_days, 
+      currentDay, 
+      dayPlan.topic, 
+      dayPlan.description, 
+      options?.tone, 
+      options?.audience, 
+      options?.length,
+      options
+    );
+    
+    const imagePrompt = await generateImagePrompt(postText, options);
+
+    const draftId = nanoid();
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO drafts (id, raw_input, post_text, image_prompt, status, created_at, updated_at, series_id, series_day)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(draftId, dayPlan.topic, postText, imagePrompt, "draft", now, now, seriesId, currentDay);
+
+    // Update series current_day
+    db.prepare("UPDATE series SET current_day = ?, updated_at = ? WHERE id = ?").run(currentDay, now, seriesId);
+
+    const draftRow = db.prepare("SELECT * FROM drafts WHERE id = ?").get(draftId);
+    const updatedSeries = db.prepare("SELECT * FROM series WHERE id = ?").get(seriesId);
+
+    return res.json({ 
+      draft: draftRow, 
+      series: { ...updatedSeries, plan_json: JSON.parse(updatedSeries.plan_json) } 
+    });
   } catch (err) {
-    console.error("Publish error:", err);
-    return res.status(500).json({ error: err.message || "Failed to publish" });
+    console.error("Generate series draft error:", err);
+    return res.status(500).json({ error: err.message || "Failed to generate series draft" });
+  }
+});
+
+// Fetch all drafts
+router.get("/drafts", (req, res) => {
+  const rows = db.prepare("SELECT * FROM drafts ORDER BY datetime(created_at) DESC LIMIT 50").all();
+  return res.json({ drafts: rows });
+});
+
+// Fetch all series
+router.get("/series", (req, res) => {
+  const rows = db.prepare("SELECT * FROM series ORDER BY datetime(created_at) DESC LIMIT 20").all();
+  return res.json({ series: rows.map(r => ({ ...r, plan_json: JSON.parse(r.plan_json) })) });
+});
+
+// Fetch specific series
+router.get("/series/:id", (req, res) => {
+  const row = db.prepare("SELECT * FROM series WHERE id = ?").get(req.params.id);
+  if (!row) return res.status(404).json({ error: "Not found" });
+  return res.json({ series: { ...row, plan_json: JSON.parse(row.plan_json) } });
+});
+
+// AI Trends
+router.get("/trends", async (req, res) => {
+  try {
+    const trends = await getTrendingTopics({ provider: req.query.provider });
+    res.json({ trends });
+  } catch(err) {
+    res.status(500).json({ error: "Failed to fetch trends" });
   }
 });
 
 // Health check
 router.get("/health", (req, res) => res.json({ ok: true }));
 
-// Config status (for UI to show what's configured)
+// Config status
 router.get("/config-status", (req, res) => {
   res.json({
-    llm: {
-      provider: config.llm.useOllama ? "ollama" : "openai",
-      configured: config.llm.useOllama ? true : !!config.llm.openaiKey,
-    },
-    image: {
-      provider: config.image.useDalle ? "dalle" : "pollinations",
-      configured: config.image.useDalle ? !!config.llm.openaiKey : true, // pollinations needs no key
-    },
-    linkedin: {
-      configured: !!(config.linkedin.email && config.linkedin.password),
-    },
+    llm: { provider: "gemini", configured: !!config.llm.geminiKey },
   });
 });
 

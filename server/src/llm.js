@@ -1,76 +1,64 @@
-const { config } = require('./config')
+const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { config } = require('./config');
 
-// OpenAI provider (free tier available for new accounts)
-async function openAIChat(messages, options = {}) {
-  if (!config.llm.openaiKey) {
-    throw new Error('OPENAI_API_KEY not configured in .env')
+async function chat(prompt, options = {}) {
+  const provider = options.provider || 'gemini';
+
+  if (provider === 'ollama') {
+    return chatOllama(prompt, options);
   }
-  
-  const model = options.model || 'gpt-4o-mini' // Cheapest option, good quality
-  
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${config.llm.openaiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      temperature: options.temperature ?? 0.7,
-      max_tokens: options.maxTokens ?? 1500,
-    }),
-  })
-  
-  if (!res.ok) {
-    const err = await res.text()
-    throw new Error(`OpenAI API error: ${res.status} - ${err}`)
-  }
-  
-  const data = await res.json()
-  return data.choices[0]?.message?.content?.trim() || ''
+  return chatGemini(prompt, options);
 }
 
-// Ollama provider (completely free, local)
-async function ollamaChat(messages, options = {}) {
-  const model = options.model || config.llm.ollamaModel
-  
-  // Convert messages to Ollama format
-  const prompt = messages.map(m => {
-    if (m.role === 'system') return `[System]: ${m.content}`
-    if (m.role === 'user') return `[User]: ${m.content}`
-    if (m.role === 'assistant') return `[Assistant]: ${m.content}`
-    return m.content
-  }).join('\n\n')
-  
-  const res = await fetch(`${config.llm.ollamaHost}/api/generate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model,
-      prompt,
-      stream: false,
-      options: {
-        temperature: options.temperature ?? 0.7,
-      },
-    }),
-  })
-  
-  if (!res.ok) {
-    const err = await res.text()
-    throw new Error(`Ollama API error: ${res.status} - ${err}`)
+async function chatOllama(prompt, options = {}) {
+  try {
+    const res = await fetch("http://localhost:11434/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "phi3:mini",
+        prompt: prompt,
+        stream: false,
+        system: options.systemInstruction || "",
+        options: {
+          temperature: options.temperature || 0.7
+        }
+      })
+    });
+    
+    if (!res.ok) {
+      throw new Error(`Ollama Error: ${res.statusText}`);
+    }
+    
+    const data = await res.json();
+    return data.response;
+  } catch (err) {
+    console.error("Local Ollama Error:", err);
+    throw new Error("Make sure Ollama is running locally with the 'phi3:mini' model installed.");
   }
-  
-  const data = await res.json()
-  return data.response?.trim() || ''
 }
 
-// Main chat function - chooses provider based on config
-async function chat(messages, options = {}) {
-  if (config.llm.useOllama) {
-    return ollamaChat(messages, options)
+async function chatGemini(prompt, options = {}) {
+  if (!config.llm.geminiKey) {
+    throw new Error('GEMINI_API_KEY not configured in .env');
   }
-  return openAIChat(messages, options)
+
+  const modelName = options.model || 'gemini-flash-latest';
+  const genAI = new GoogleGenerativeAI(config.llm.geminiKey);
+  const model = genAI.getGenerativeModel({ 
+    model: modelName,
+    systemInstruction: options.systemInstruction || '',
+  });
+  
+  const result = await model.generateContent({
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: options.temperature || 0.7,
+    }
+  });
+
+  const response = await result.response;
+  return response.text();
 }
 
-module.exports = { chat, openAIChat, ollamaChat }
+module.exports = { chat };
